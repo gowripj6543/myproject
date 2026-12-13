@@ -32,8 +32,8 @@ Wordhaven is a full-stack English dictionary and personal vocabulary notebook bu
    MONGODB_URI=mongodb://127.0.0.1:27017/wordhaven
    ```
 
-   > If you don't have a local MongoDB server running, you can start one with Docker:
-   > `docker run -d --name wordhaven-mongo -p 27017:27017 mongo:7`
+   > If you don't have a local MongoDB server running, start one with Docker Compose using `compose.yml`:
+   > `docker compose up -d`
 
 2. **Install dependencies**
 
@@ -77,6 +77,8 @@ Wordhaven is a full-stack English dictionary and personal vocabulary notebook bu
 ```text
 .
 ├── ANTIGRAVITY.md
+├── README.md
+├── compose.yml
 ├── .env.example
 ├── package.json
 ├── client/
