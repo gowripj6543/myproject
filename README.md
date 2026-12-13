@@ -32,8 +32,11 @@ Wordhaven is a full-stack English dictionary and personal vocabulary notebook bu
    MONGODB_URI=mongodb://127.0.0.1:27017/wordhaven
    ```
 
-   > If you don't have a local MongoDB server running, start one with Docker Compose using `compose.yml`:
-   > `docker compose up -d`
+   > If you don't have a local MongoDB server running, start only the database service with Docker Compose:
+   > `docker compose up -d mongo`
+   >
+   > Or run the full containerized stack (Express + built React client + MongoDB) on `http://localhost:5000`:
+   > `docker compose up --build`
 
 2. **Install dependencies**
 
@@ -77,8 +80,10 @@ Wordhaven is a full-stack English dictionary and personal vocabulary notebook bu
 ```text
 .
 ├── ANTIGRAVITY.md
+├── Dockerfile
 ├── README.md
 ├── compose.yml
+├── .dockerignore
 ├── .env.example
 ├── package.json
 ├── client/
