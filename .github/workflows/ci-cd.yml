@@ -119,7 +119,7 @@ jobs:
         run: |
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
 
       - name: Deploy containers to EC2
@@ -132,6 +132,7 @@ jobs:
           GHCR_USER: ${{ github.actor }}
         run: |
           SSH_PORT="${EC2_PORT:-22}"
+          SSH_OPTS="-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=5"
           BACKEND_IMAGE="ghcr.io/${REPO_LOWER}-backend:${GITHUB_SHA}"
           FRONTEND_IMAGE="ghcr.io/${REPO_LOWER}-frontend:${GITHUB_SHA}"
 
@@ -140,17 +141,25 @@ jobs:
             "$FRONTEND_IMAGE" \
             "${MONGODB_URI:-mongodb://mongo:27017/wordhaven}" > .deploy.env
 
-          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+          echo "1/4 Connecting to EC2 (${EC2_USER}@${EC2_HOST}:${SSH_PORT})..."
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" $SSH_OPTS \
             "${EC2_USER}@${EC2_HOST}" "mkdir -p ~/wordhaven"
 
-          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+          echo "2/4 Copying compose.yml and .env to EC2..."
+          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" $SSH_OPTS \
             compose.prod.yml "${EC2_USER}@${EC2_HOST}:~/wordhaven/compose.yml"
-          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" $SSH_OPTS \
             .deploy.env "${EC2_USER}@${EC2_HOST}:~/wordhaven/.env"
 
-          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+          echo "3/4 Pulling images and starting containers..."
+          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" $SSH_OPTS \
             "${EC2_USER}@${EC2_HOST}" \
-            "docker login ghcr.io -u '${GHCR_USER}' --password-stdin && cd ~/wordhaven && docker compose pull && docker compose up -d --remove-orphans && docker image prune -f && docker compose ps && sleep 3 && curl -fsS http://127.0.0.1:5000/api/health && curl -fsS -I http://127.0.0.1:80/ | head -n 1"
+            "docker login ghcr.io -u '${GHCR_USER}' --password-stdin && cd ~/wordhaven && docker compose pull && docker compose up -d --remove-orphans && docker image prune -f && docker compose ps"
+
+          echo "4/4 Verifying health endpoints on EC2..."
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" $SSH_OPTS \
+            "${EC2_USER}@${EC2_HOST}" \
+            "sleep 3 && curl -fsS http://127.0.0.1:5000/api/health && curl -fsS -I http://127.0.0.1:80/ | head -n 1"
 
       - name: Clean up temporary deployment files
         if: always()
