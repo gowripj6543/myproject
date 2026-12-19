@@ -14,8 +14,35 @@ export class DictionaryUpstreamError extends Error {
   }
 }
 
+const DATAMUSE_POS_MAP = {
+  n: 'noun',
+  v: 'verb',
+  adj: 'adjective',
+  adv: 'adverb',
+  u: 'other',
+};
+
 function uniqueStrings(values) {
-  return [...new Set((values || []).filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim()))];
+  return [
+    ...new Set(
+      (values || [])
+        .filter((item) => typeof item === 'string' && item.trim())
+        .map((item) => item.trim())
+    ),
+  ];
+}
+
+function stripHtml(value) {
+  return String(value || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function normalizeDictionaryEntries(entries, fallbackWord = '') {
@@ -84,7 +111,8 @@ export function normalizeDictionaryEntries(entries, fallbackWord = '') {
       antonyms: uniqueStrings(m.antonyms),
     }));
 
-  const origin = entries.find((e) => typeof e.origin === 'string' && e.origin.trim())?.origin.trim() || '';
+  const origin =
+    entries.find((e) => typeof e.origin === 'string' && e.origin.trim())?.origin.trim() || '';
   const sourceUrls = uniqueStrings(entries.flatMap((e) => e.sourceUrls || []));
 
   return {
@@ -97,32 +125,191 @@ export function normalizeDictionaryEntries(entries, fallbackWord = '') {
   };
 }
 
-export function createDictionaryService({ baseUrl, fetchImpl = fetch } = {}) {
+export function normalizeWiktionaryPayload(payload, word) {
+  const sections = Array.isArray(payload?.en) ? payload.en : [];
+  const meaningsByPos = new Map();
+
+  for (const section of sections) {
+    const partOfSpeech = (section?.partOfSpeech || 'other').trim().toLowerCase();
+    if (!meaningsByPos.has(partOfSpeech)) {
+      meaningsByPos.set(partOfSpeech, {
+        partOfSpeech,
+        definitions: [],
+        synonyms: [],
+        antonyms: [],
+      });
+    }
+    const bucket = meaningsByPos.get(partOfSpeech);
+
+    for (const item of section.definitions || []) {
+      const definition = stripHtml(item?.definition);
+      if (!definition) continue;
+      const rawExample = item?.parsedExamples?.[0]?.example || item?.examples?.[0] || '';
+      bucket.definitions.push({
+        definition,
+        example: stripHtml(rawExample),
+        synonyms: [],
+        antonyms: [],
+      });
+    }
+  }
+
+  const meanings = [...meaningsByPos.values()].filter((m) => m.definitions.length > 0);
+  if (meanings.length === 0) {
+    throw new DictionaryNotFoundError(word);
+  }
+
+  return {
+    word: word.trim().toLowerCase(),
+    phonetic: '',
+    phonetics: [],
+    origin: '',
+    meanings,
+    sourceUrls: [`https://en.wiktionary.org/wiki/${encodeURIComponent(word.trim().toLowerCase())}`],
+  };
+}
+
+export function normalizeDatamusePayload(payload, word) {
+  const normalizedWord = word.trim().toLowerCase();
+  const match = Array.isArray(payload)
+    ? payload.find((item) => item?.word?.toLowerCase() === normalizedWord && Array.isArray(item.defs))
+    : null;
+
+  if (!match || match.defs.length === 0) {
+    throw new DictionaryNotFoundError(word);
+  }
+
+  const meaningsByPos = new Map();
+  for (const rawDef of match.defs) {
+    const tabIndex = rawDef.indexOf('\t');
+    const posCode = tabIndex >= 0 ? rawDef.slice(0, tabIndex).trim().toLowerCase() : 'u';
+    const defText = (tabIndex >= 0 ? rawDef.slice(tabIndex + 1) : rawDef).trim();
+    if (!defText) continue;
+
+    const partOfSpeech = DATAMUSE_POS_MAP[posCode] || 'other';
+    if (!meaningsByPos.has(partOfSpeech)) {
+      meaningsByPos.set(partOfSpeech, {
+        partOfSpeech,
+        definitions: [],
+        synonyms: [],
+        antonyms: [],
+      });
+    }
+    meaningsByPos.get(partOfSpeech).definitions.push({
+      definition: defText,
+      example: '',
+      synonyms: [],
+      antonyms: [],
+    });
+  }
+
+  const meanings = [...meaningsByPos.values()].filter((m) => m.definitions.length > 0);
+  if (meanings.length === 0) {
+    throw new DictionaryNotFoundError(word);
+  }
+
+  return {
+    word: normalizedWord,
+    phonetic: '',
+    phonetics: [],
+    origin: '',
+    meanings,
+    sourceUrls: ['https://www.datamuse.com/api/'],
+  };
+}
+
+export function createDictionaryService({
+  baseUrl,
+  wiktionaryBaseUrl = 'https://en.wiktionary.org/api/rest_v1/page/definition',
+  datamuseBaseUrl = 'https://api.datamuse.com/words',
+  fetchImpl = fetch,
+  enableFallbacks = true,
+} = {}) {
   const apiBase = (baseUrl || 'https://api.dictionaryapi.dev/api/v2/entries/en').replace(/\/+$/, '');
+  const wiktionaryBase = wiktionaryBaseUrl.replace(/\/+$/, '');
+  const datamuseBase = datamuseBaseUrl.replace(/\/+$/, '');
+
+  async function fetchJson(url, headers = {}) {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Wordhaven/1.0',
+          ...headers,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (error) {
+      throw new DictionaryUpstreamError(`Dictionary lookup failed: ${error.message}`);
+    }
+
+    if (response.status === 404) {
+      return { notFound: true };
+    }
+
+    if (!response.ok) {
+      throw new DictionaryUpstreamError(`Dictionary service responded with HTTP ${response.status}.`);
+    }
+
+    try {
+      return { data: await response.json() };
+    } catch (error) {
+      throw new DictionaryUpstreamError(`Invalid dictionary response: ${error.message}`);
+    }
+  }
+
+  async function lookupPrimary(word) {
+    const result = await fetchJson(`${apiBase}/${encodeURIComponent(word)}`);
+    if (result.notFound) {
+      throw new DictionaryNotFoundError(word);
+    }
+    return normalizeDictionaryEntries(result.data, word);
+  }
+
+  async function lookupWiktionary(word) {
+    const result = await fetchJson(`${wiktionaryBase}/${encodeURIComponent(word)}`);
+    if (result.notFound) {
+      throw new DictionaryNotFoundError(word);
+    }
+    return normalizeWiktionaryPayload(result.data, word);
+  }
+
+  async function lookupDatamuse(word) {
+    const result = await fetchJson(
+      `${datamuseBase}?sp=${encodeURIComponent(word)}&md=d&max=1`
+    );
+    if (result.notFound) {
+      throw new DictionaryNotFoundError(word);
+    }
+    return normalizeDatamusePayload(result.data, word);
+  }
 
   return {
     async lookupWord(word) {
-      const url = `${apiBase}/${encodeURIComponent(word)}`;
-      let response;
       try {
-        response = await fetchImpl(url, {
-          headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(8000),
-        });
-      } catch (error) {
-        throw new DictionaryUpstreamError(`Dictionary lookup failed: ${error.message}`);
+        return await lookupPrimary(word);
+      } catch (primaryError) {
+        if (primaryError instanceof DictionaryNotFoundError || !enableFallbacks) {
+          throw primaryError;
+        }
+        // Fallback when dictionaryapi.dev blocks datacenter IPs (e.g. HTTP 403 on AWS EC2)
+        try {
+          return await lookupWiktionary(word);
+        } catch (wiktionaryError) {
+          if (wiktionaryError instanceof DictionaryNotFoundError) {
+            throw wiktionaryError;
+          }
+          try {
+            return await lookupDatamuse(word);
+          } catch (datamuseError) {
+            if (datamuseError instanceof DictionaryNotFoundError) {
+              throw datamuseError;
+            }
+            throw primaryError;
+          }
+        }
       }
-
-      if (response.status === 404) {
-        throw new DictionaryNotFoundError(word);
-      }
-
-      if (!response.ok) {
-        throw new DictionaryUpstreamError(`Dictionary service responded with HTTP ${response.status}.`);
-      }
-
-      const payload = await response.json();
-      return normalizeDictionaryEntries(payload, word);
     },
   };
 }

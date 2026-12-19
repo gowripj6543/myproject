@@ -39,8 +39,9 @@ export function createApp({
 
   app.use((err, req, res, _next) => {
     const statusCode = err.statusCode || 500;
+    const isUnexpectedServerError = statusCode >= 500 && !err.statusCode;
     const message =
-      statusCode >= 500 && process.env.NODE_ENV === 'production'
+      isUnexpectedServerError && process.env.NODE_ENV === 'production'
         ? 'Internal server error.'
         : err.message || 'Internal server error.';
     if (statusCode >= 500) {

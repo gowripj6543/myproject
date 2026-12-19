@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createApp } from '../src/app.js';
 import {
+  createDictionaryService,
   normalizeDictionaryEntries,
   DictionaryNotFoundError,
   DictionaryUpstreamError,
@@ -272,5 +273,80 @@ describe('Wordhaven API routes', () => {
 
     const missing = await requestJson(server, 'GET', '/api/words/missingword');
     assert.equal(missing.status, 404);
+  });
+
+  it('surfaces explicit 502 error messages even when NODE_ENV=production', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const res = await requestJson(server, 'GET', '/api/words/upstreamfail');
+      assert.equal(res.status, 502);
+      assert.equal(res.data.error, 'Upstream down');
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+});
+
+describe('createDictionaryService fallbacks', () => {
+  it('falls back to Wiktionary when primary dictionaryapi.dev returns 403', async () => {
+    const service = createDictionaryService({
+      fetchImpl: async (url) => {
+        if (url.includes('dictionaryapi.dev')) {
+          return { status: 403, ok: false };
+        }
+        if (url.includes('wiktionary.org')) {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => ({
+              en: [
+                {
+                  partOfSpeech: 'Noun',
+                  definitions: [
+                    {
+                      definition: 'Finding <b>good</b> things by chance.',
+                      parsedExamples: [{ example: 'Pure <i>serendipity</i>.' }],
+                    },
+                  ],
+                },
+              ],
+            }),
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const entry = await service.lookupWord('serendipity');
+    assert.equal(entry.word, 'serendipity');
+    assert.equal(entry.meanings[0].partOfSpeech, 'noun');
+    assert.equal(entry.meanings[0].definitions[0].definition, 'Finding good things by chance.');
+    assert.equal(entry.meanings[0].definitions[0].example, 'Pure serendipity.');
+  });
+
+  it('falls back to Datamuse when both primary and Wiktionary fail', async () => {
+    const service = createDictionaryService({
+      fetchImpl: async (url) => {
+        if (url.includes('datamuse.com')) {
+          return {
+            status: 200,
+            ok: true,
+            json: async () => [
+              {
+                word: 'lucid',
+                defs: ['adj\tClearly expressed and easy to understand.'],
+              },
+            ],
+          };
+        }
+        return { status: 403, ok: false };
+      },
+    });
+
+    const entry = await service.lookupWord('lucid');
+    assert.equal(entry.word, 'lucid');
+    assert.equal(entry.meanings[0].partOfSpeech, 'adjective');
+    assert.equal(entry.meanings[0].definitions[0].definition, 'Clearly expressed and easy to understand.');
   });
 });
