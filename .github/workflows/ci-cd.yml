@@ -1,0 +1,157 @@
+name: Wordhaven CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test-and-build:
+    name: Test & Build Application
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Run backend tests
+        run: npm test
+
+      - name: Install frontend dependencies
+        run: npm --prefix client ci
+
+      - name: Build frontend bundle
+        run: npm --prefix client run build
+
+  docker-build-and-push:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    needs: test-and-build
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set lowercase repository name
+        run: echo "REPO_LOWER=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./server/Dockerfile
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ghcr.io/${{ env.REPO_LOWER }}-backend:${{ github.sha }}
+            ghcr.io/${{ env.REPO_LOWER }}-backend:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./client
+          file: ./client/Dockerfile
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ghcr.io/${{ env.REPO_LOWER }}-frontend:${{ github.sha }}
+            ghcr.io/${{ env.REPO_LOWER }}-frontend:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-ec2:
+    name: Deploy to AWS EC2
+    runs-on: ubuntu-latest
+    needs: docker-build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set lowercase repository name
+        run: echo "REPO_LOWER=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Validate required deployment secrets
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_USER" ] || [ -z "$EC2_SSH_KEY" ]; then
+            echo "Missing required GitHub Secrets: EC2_HOST, EC2_USER, and EC2_SSH_KEY must be configured."
+            exit 1
+          fi
+
+      - name: Configure SSH key
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      - name: Deploy containers to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_PORT: ${{ secrets.EC2_PORT }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          SSH_PORT="${EC2_PORT:-22}"
+          BACKEND_IMAGE="ghcr.io/${REPO_LOWER}-backend:${GITHUB_SHA}"
+          FRONTEND_IMAGE="ghcr.io/${REPO_LOWER}-frontend:${GITHUB_SHA}"
+
+          printf 'BACKEND_IMAGE=%s\nFRONTEND_IMAGE=%s\nMONGODB_URI=%s\n' \
+            "$BACKEND_IMAGE" \
+            "$FRONTEND_IMAGE" \
+            "${MONGODB_URI:-mongodb://mongo:27017/wordhaven}" > .deploy.env
+
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+            "${EC2_USER}@${EC2_HOST}" "mkdir -p ~/wordhaven"
+
+          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+            compose.prod.yml "${EC2_USER}@${EC2_HOST}:~/wordhaven/compose.yml"
+          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+            .deploy.env "${EC2_USER}@${EC2_HOST}:~/wordhaven/.env"
+
+          printf '%s\n' "$GHCR_TOKEN" | ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=accept-new \
+            "${EC2_USER}@${EC2_HOST}" \
+            "docker login ghcr.io -u '${GHCR_USER}' --password-stdin && cd ~/wordhaven && docker compose pull && docker compose up -d --remove-orphans && docker image prune -f && docker compose ps && sleep 3 && curl -fsS http://127.0.0.1:5000/api/health && curl -fsS -I http://127.0.0.1:80/ | head -n 1"
+
+      - name: Clean up temporary deployment files
+        if: always()
+        run: rm -f ~/.ssh/deploy_key .deploy.env

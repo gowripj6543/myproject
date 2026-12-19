@@ -22,17 +22,27 @@ async function start() {
     console.log(`[wordhaven] API listening on http://localhost:${env.port}`);
   });
 
-  connectToDatabase(env.mongodbUri)
-    .then(() => {
+  let retryTimer = null;
+  let isShuttingDown = false;
+
+  async function connectWithRetry() {
+    if (isShuttingDown) return;
+    try {
+      await connectToDatabase(env.mongodbUri);
       console.log('[wordhaven] Connected to MongoDB');
-    })
-    .catch((error) => {
+    } catch (error) {
       console.warn(
-        `[wordhaven] Initial MongoDB connection failed (${error.message}). Server is running and reporting database status on /api/health.`
+        `[wordhaven] MongoDB connection failed (${error.message}). Retrying in 5s...`
       );
-    });
+      retryTimer = setTimeout(connectWithRetry, 5000);
+    }
+  }
+
+  connectWithRetry();
 
   const shutdown = () => {
+    isShuttingDown = true;
+    if (retryTimer) clearTimeout(retryTimer);
     server.close(() => {
       process.exit(0);
     });

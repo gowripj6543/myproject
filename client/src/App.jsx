@@ -42,23 +42,33 @@ export function App() {
 
   useEffect(() => {
     let cancelled = false;
-    async function bootstrap() {
+    let pollTimer = null;
+
+    async function checkHealthAndSync() {
       try {
         const healthData = await fetchHealth();
         if (cancelled) return;
         setHealth(healthData);
         if (healthData?.database?.connected) {
+          setError('');
           await loadLists('', 'recent');
+          return;
         }
       } catch (err) {
         if (!cancelled) {
           setError(err.message);
         }
       }
+
+      if (!cancelled) {
+        pollTimer = setTimeout(checkHealthAndSync, 3000);
+      }
     }
-    bootstrap();
+
+    checkHealthAndSync();
     return () => {
       cancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
     };
   }, []);
 
